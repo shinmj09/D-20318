@@ -12,162 +12,173 @@ from sklearn.metrics import (
 
 # 1. 페이지 설정
 st.set_page_config(
-    page_title="미국 관세율 vs 한국 대미 수출 회귀분석",
+    page_title="미국 관세율·환율 vs 한국 대미 수출 다중 회귀분석",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("📊 미국 실효관세율과 한국 대미 수출액 회귀분석 웹앱")
+st.title("📊 미국 실효관세율·원/달러 환율과 한국 대미 수출액 회귀분석")
 st.markdown("""
-**USITC DataWeb(관세 징수액·수입액)**과 **K-STAT(한국의 월별 대미 수출액)** 공식 통계를 병합하여,  
-분석 기간을 전환하며 **선형회귀**와 **로지스틱 회귀** 모델의 변화를 비교할 수 있는 대시보드입니다.
+**USITC DataWeb(관세)** + **K-STAT(대미 수출액)** + **FRED DEXKOUS(원/달러 환율)** 데이터를 병합하여,  
+**단순 회귀(관세율 단독)**와 **다중 회귀(관세율 + 환율)** 모델의 성능을 비교하는 대시보드입니다.
 """)
 
-# 2. 데이터 불러오기 (경로 안전 처리)
+# 2. 데이터 불러오기
 @st.cache_data
 def load_data():
-    csv_path = Path(__file__).parent / "merged_tariff_export.csv"
+    csv_path = Path(__file__).parent / "merged_tariff_export_fx.csv"
     return pd.read_csv(csv_path)
 
 df_all = load_data()
 
-# 3. 사이드바 - 분석 기간 선택 및 예측 시뮬레이터
+def adj_r2(r2_val, n, p):
+    return 1 - (1 - r2_val) * (n - 1) / (n - p - 1)
+
+def calc_vif(X_df):
+    vifs = {}
+    for col in X_df.columns:
+        others = [c for c in X_df.columns if c != col]
+        lr = LinearRegression().fit(X_df[others], X_df[col])
+        r2_i = lr.score(X_df[others], X_df[col])
+        vifs[col] = 1 / (1 - r2_i) if r2_i < 1 else np.inf
+    return vifs
+
+# 3. 사이드바 - 분석 기간 선택 및 시뮬레이터
 st.sidebar.header("📅 분석 기간 선택")
 period_option = st.sidebar.radio(
     "데이터 범위",
-    ["2018~2026 전체 (106개월)", "2024~2026 최근 (34개월)"],
+    ["2021-12~2026-10 전체 (59개월)", "2024-01~2026-10 최근 (34개월)"],
     index=0
 )
 
-if "2024~2026" in period_option:
+if "2024-01" in period_option:
     df = df_all[df_all["Year"] >= 2024].copy()
     period_label = "2024-01 ~ 2026-10 (34개월)"
 else:
     df = df_all.copy()
-    period_label = "2018-01 ~ 2026-10 (106개월)"
+    period_label = "2021-12 ~ 2026-10 (59개월)"
 
 # 4. 모델 학습 (8:2 분할)
-X = df[["Effective_Tariff_Rate"]].values
+X_simple = df[["Effective_Tariff_Rate"]].values
+X_multi = df[["Effective_Tariff_Rate", "USD_KRW"]].values
 y_reg = df["Export_USD_B"].values
 y_clf = df["Export_Decrease"].values
 
-X_tr, X_te, y_reg_tr, y_reg_te, y_clf_tr, y_clf_te = train_test_split(
-    X, y_reg, y_clf, test_size=0.2, random_state=42
+X_s_tr, X_s_te, X_m_tr, X_m_te, y_reg_tr, y_reg_te, y_clf_tr, y_clf_te = train_test_split(
+    X_simple, X_multi, y_reg, y_clf, test_size=0.2, random_state=42
 )
 
-lr_model = LinearRegression()
-lr_model.fit(X_tr, y_reg_tr)
-y_reg_pred = lr_model.predict(X_te)
+# 단순 선형회귀
+lr_simple = LinearRegression().fit(X_s_tr, y_reg_tr)
+pred_s_te = lr_simple.predict(X_s_te)
+r2_s = r2_score(y_reg_te, pred_s_te)
+ar2_s = adj_r2(r2_s, len(y_reg_te), 1)
+mae_s = mean_absolute_error(y_reg_te, pred_s_te)
+rmse_s = np.sqrt(mean_squared_error(y_reg_te, pred_s_te))
 
-clf_model = LogisticRegression(random_state=42)
-clf_model.fit(X_tr, y_clf_tr)
-y_clf_pred = clf_model.predict(X_te)
+# 다중 선형회귀
+lr_multi = LinearRegression().fit(X_m_tr, y_reg_tr)
+pred_m_te = lr_multi.predict(X_m_te)
+r2_m = r2_score(y_reg_te, pred_m_te)
+ar2_m = adj_r2(r2_m, len(y_reg_te), 2)
+mae_m = mean_absolute_error(y_reg_te, pred_m_te)
+rmse_m = np.sqrt(mean_squared_error(y_reg_te, pred_m_te))
 
-# 평가 지표
-r2 = r2_score(y_reg_te, y_reg_pred)
-mae = mean_absolute_error(y_reg_te, y_reg_pred)
-rmse = np.sqrt(mean_squared_error(y_reg_te, y_reg_pred))
+# 로지스틱 회귀 (다중)
+clf_multi = LogisticRegression(random_state=42).fit(X_m_tr, y_clf_tr)
+pred_c_te = clf_multi.predict(X_m_te)
+acc_c = accuracy_score(y_clf_te, pred_c_te)
+prec_c = precision_score(y_clf_te, pred_c_te, zero_division=0)
+rec_c = recall_score(y_clf_te, pred_c_te, zero_division=0)
+f1_c = f1_score(y_clf_te, pred_c_te, zero_division=0)
+cm = confusion_matrix(y_clf_te, pred_c_te)
 
-acc = accuracy_score(y_clf_te, y_clf_pred)
-prec = precision_score(y_clf_te, y_clf_pred, zero_division=0)
-rec = recall_score(y_clf_te, y_clf_pred, zero_division=0)
-f1 = f1_score(y_clf_te, y_clf_pred, zero_division=0)
-cm = confusion_matrix(y_clf_te, y_clf_pred)
+vifs = calc_vif(df[["Effective_Tariff_Rate", "USD_KRW"]])
 
-# 사이드바 예측 시뮬레이터
+# 사이드바 시뮬레이터
 st.sidebar.divider()
-st.sidebar.header("🎛️ 관세율 예측 시뮬레이터")
-tariff_input = st.sidebar.slider(
-    "가상의 미국 실효관세율 (%)",
-    min_value=0.0,
-    max_value=20.0,
-    value=5.0,
-    step=0.1
-)
+st.sidebar.header("🎛️ 예측 시뮬레이터")
+tariff_input = st.sidebar.slider("가상의 미국 실효관세율 (%)", 0.0, 20.0, 5.0, 0.1)
+fx_input = st.sidebar.slider("가상의 원/달러 환율 (원)", 1150, 1600, 1380, 10)
 
-pred_export = lr_model.predict([[tariff_input]])[0]
-pred_prob = clf_model.predict_proba([[tariff_input]])[0][1]
+pred_exp_s = lr_simple.predict([[tariff_input]])[0]
+pred_exp_m = lr_multi.predict([[tariff_input, fx_input]])[0]
+pred_prob = clf_multi.predict_proba([[tariff_input, fx_input]])[0][1]
 pred_class = "감소 예상 (1)" if pred_prob >= 0.5 else "유지/증가 예상 (0)"
 
-st.sidebar.metric("예상 월간 대미 수출액", f"${pred_export:.2f} B")
-st.sidebar.metric("전년 동월 대비 감소 확률", f"{pred_prob * 100:.1f}%")
+st.sidebar.metric("단순 회귀 예상 수출액 (관세율만)", f"${pred_exp_s:.2f} B")
+st.sidebar.metric("다중 회귀 예상 수출액 (관세+환율)", f"${pred_exp_m:.2f} B")
+st.sidebar.metric("수출 감소 확률 (YoY < 0%)", f"{pred_prob * 100:.1f}%")
 st.sidebar.info(f"이진 분류 결과 (기준선 0.5): **{pred_class}**")
 
 # 5. 탭 구성
-tab1, tab2, tab3 = st.tabs(["📈 회귀 모델 시각화", "📋 모델 평가 지표", "🗂️ 원본 데이터 살펴보기"])
+tab1, tab2, tab3 = st.tabs(["📈 실제값 vs 예측값 비교", "📋 모델 평가 지표 & VIF", "🗂️ 병합 데이터 살펴보기"])
 
 with tab1:
-    st.caption(f"현재 선택된 분석 기간: **{period_label}** (학습 {len(X_tr)}개월 / 평가 {len(X_te)}개월)")
+    st.caption(f"현재 분석 기간: **{period_label}** (학습 {len(y_reg_tr)}개월 / 평가 {len(y_reg_te)}개월)")
     col1, col2 = st.columns(2)
 
+    lims = [
+        min(y_reg_te.min(), pred_s_te.min(), pred_m_te.min()) - 1,
+        max(y_reg_te.max(), pred_s_te.max(), pred_m_te.max()) + 1
+    ]
+
     with col1:
-        st.subheader("선형회귀 (관세율 → 수출액)")
-        fig1, ax1 = plt.subplots(figsize=(6.5, 4.5))
-        x_line = np.linspace(0, 20, 200).reshape(-1, 1)
-        ax1.scatter(X_tr, y_reg_tr, alpha=0.65, color="#2b6cb0", label=f"Train Data ({len(X_tr)})")
-        ax1.scatter(X_te, y_reg_te, alpha=0.85, color="#dd6b20", marker="^", s=60, label=f"Test Data ({len(X_te)})")
-        ax1.plot(x_line, lr_model.predict(x_line), color="#e53e3e", linewidth=2.2,
-                 label=f"y = {lr_model.coef_[0]:.2f}x + {lr_model.intercept_:.2f}")
-        ax1.scatter([tariff_input], [pred_export], color="black", s=110, zorder=5,
-                    label=f"Selected ({tariff_input:.1f}%, ${pred_export:.2f}B)")
-        ax1.set_xlabel("Effective Tariff Rate (%)")
-        ax1.set_ylabel("Korea Exports to U.S. ($ Billion)")
-        ax1.set_title(f"Linear Regression ({period_label})")
+        st.subheader("단순 회귀 (관세율 단독)")
+        fig1, ax1 = plt.subplots(figsize=(6, 4.5))
+        ax1.scatter(y_reg_te, pred_s_te, color="#2b6cb0", alpha=0.85, s=70)
+        ax1.plot(lims, lims, "r--", linewidth=1.8, label="Perfect Prediction (y=x)")
+        ax1.set_title(f"Simple LR | R²={r2_s:.3f}, RMSE=${rmse_s:.2f}B")
+        ax1.set_xlabel("Actual Export ($ Billion)")
+        ax1.set_ylabel("Predicted Export ($ Billion)")
+        ax1.set_xlim(lims)
+        ax1.set_ylim(lims)
         ax1.legend()
         ax1.grid(alpha=0.3)
         st.pyplot(fig1)
 
     with col2:
-        st.subheader("로지스틱 회귀 (수출 감소 확률)")
-        fig2, ax2 = plt.subplots(figsize=(6.5, 4.5))
-        y_prob_curve = clf_model.predict_proba(x_line)[:, 1]
-        ax2.scatter(X_tr, y_clf_tr, alpha=0.6, color="#2b6cb0", label="Train (0=Up, 1=Down)")
-        ax2.scatter(X_te, y_clf_te, alpha=0.85, color="#dd6b20", marker="^", s=60, label="Test Data")
-        ax2.plot(x_line, y_prob_curve, color="#38a169", linewidth=2.4, label="Sigmoid Curve")
-        ax2.axhline(0.5, color="gray", linestyle="--", linewidth=1, label="Threshold (0.5)")
-        ax2.scatter([tariff_input], [pred_prob], color="black", s=110, zorder=5,
-                    label=f"Selected ({tariff_input:.1f}%, {pred_prob*100:.1f}%)")
-        ax2.set_xlabel("Effective Tariff Rate (%)")
-        ax2.set_ylabel("Probability of Export Decrease (YoY < 0%)")
-        ax2.set_title(f"Logistic Regression ({period_label})")
-        ax2.set_ylim(-0.08, 1.08)
-        ax2.legend(loc="center right")
+        st.subheader("다중 회귀 (관세율 + 원/달러 환율)")
+        fig2, ax2 = plt.subplots(figsize=(6, 4.5))
+        ax2.scatter(y_reg_te, pred_m_te, color="#38a169", alpha=0.85, s=70)
+        ax2.plot(lims, lims, "r--", linewidth=1.8, label="Perfect Prediction (y=x)")
+        ax2.set_title(f"Multiple LR | R²={r2_m:.3f}, RMSE=${rmse_m:.2f}B")
+        ax2.set_xlabel("Actual Export ($ Billion)")
+        ax2.set_ylabel("Predicted Export ($ Billion)")
+        ax2.set_xlim(lims)
+        ax2.set_ylim(lims)
+        ax2.legend()
         ax2.grid(alpha=0.3)
         st.pyplot(fig2)
 
 with tab2:
-    st.subheader(f"테스트 데이터({len(X_te)}개월) 기준 모델 성능")
-    m1, m2 = st.columns(2)
-    with m1:
-        st.markdown("#### 1. 선형회귀 (Linear Regression)")
-        st.write(f"- **회귀식:** `y = {lr_model.coef_[0]:.4f}x + {lr_model.intercept_:.4f}`")
-        st.write(f"- **결정계수 (R²):** `{r2:.4f}`")
-        st.write(f"- **MAE (평균 절대 오차):** `{mae:.4f}` 십억 달러")
-        st.write(f"- **RMSE (평균 제곱근 오차):** `{rmse:.4f}` 십억 달러")
+    st.subheader(f"테스트 데이터({len(y_reg_te)}개월) 기준 성능 비교")
+    comp_df = pd.DataFrame({
+        "모델": ["단순 회귀 (관세율)", "다중 회귀 (관세율 + 환율)"],
+        "Test R²": [f"{r2_s:.4f}", f"{r2_m:.4f}"],
+        "Adjusted R²": [f"{ar2_s:.4f}", f"{ar2_m:.4f}"],
+        "MAE ($B)": [f"{mae_s:.3f}", f"{mae_m:.3f}"],
+        "RMSE ($B)": [f"{rmse_s:.3f}", f"{rmse_m:.3f}"]
+    })
+    st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
-    with m2:
-        st.markdown("#### 2. 로지스틱 회귀 (Logistic Regression)")
-        st.write(f"- **Accuracy (정확도):** `{acc*100:.1f}%`")
-        st.write(f"- **Precision (정밀도):** `{prec:.3f}`")
-        st.write(f"- **Recall (재현율):** `{rec:.3f}`")
-        st.write(f"- **F1-Score:** `{f1:.3f}`")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("#### 회귀식 및 다중공선성 (VIF)")
+        st.write(f"- **단순:** `y = {lr_simple.coef_[0]:.4f}·관세율 + {lr_simple.intercept_:.4f}`")
+        st.write(f"- **다중:** `y = {lr_multi.coef_[0]:.4f}·관세율 + {lr_multi.coef_[1]:.4f}·환율 + {lr_multi.intercept_:.4f}`")
+        st.write(f"- **VIF (관세율 / 환율):** `{vifs['Effective_Tariff_Rate']:.3f}` / `{vifs['USD_KRW']:.3f}` (10 미만으로 안전)")
+
+    with c2:
+        st.markdown("#### 로지스틱 회귀 (다중: 관세율 + 환율)")
+        st.write(f"- **Accuracy:** `{acc_c*100:.1f}%` | **F1-Score:** `{f1_c:.3f}`")
+        st.write(f"- **Precision:** `{prec_c:.3f}` | **Recall:** `{rec_c:.3f}`")
         cm_df = pd.DataFrame(
             cm,
             index=["실제 유지/증가 (0)", "실제 감소 (1)"],
             columns=["예측 유지/증가 (0)", "예측 감소 (1)"]
         )
         st.dataframe(cm_df)
-
-    st.divider()
-    st.markdown("#### 📊 기간별 비교 요약")
-    comp_df = pd.DataFrame({
-        "분석 기간": ["2018~2026 전체 (106개월)", "2024~2026 최근 (34개월)"],
-        "저관세(<1%) / 고관세(≥1%)": ["87개월 / 19개월", "15개월 / 19개월"],
-        "선형회귀 R²": ["0.1318", "-0.5400"],
-        "로지스틱 정확도": ["86.4%", "85.7%"],
-        "로지스틱 F1-Score": ["0.400", "0.800"]
-    })
-    st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
 with tab3:
     st.subheader(f"병합 데이터셋 ({period_label})")
