@@ -23,11 +23,18 @@ st.markdown("""
 **단순 회귀(관세율 단독)**와 **다중 회귀(관세율 + 환율)** 모델의 성능을 비교하는 대시보드입니다.
 """)
 
-# 2. 데이터 불러오기
+# 2. 데이터 불러오기 (merged_tariff_export_fx.csv 우선, 없으면 자동 병합)
 @st.cache_data
 def load_data():
-    csv_path = Path(__file__).parent / "merged_tariff_export_fx.csv"
-    return pd.read_csv(csv_path)
+    base_dir = Path(__file__).parent
+    fx_merged_path = base_dir / "merged_tariff_export_fx.csv"
+    if fx_merged_path.exists():
+        return pd.read_csv(fx_merged_path)
+    df_base = pd.read_csv(base_dir / "merged_tariff_export.csv")
+    fx = pd.read_csv(base_dir / "DEXKOUS.csv")
+    fx["YearMonth"] = fx["observation_date"].str.slice(0, 7)
+    fx = fx.rename(columns={"DEXKOUS": "USD_KRW"}).dropna(subset=["USD_KRW"])[["YearMonth", "USD_KRW"]]
+    return pd.merge(df_base, fx, on="YearMonth", how="inner").sort_values("YearMonth").reset_index(drop=True)
 
 df_all = load_data()
 
@@ -112,9 +119,36 @@ st.sidebar.metric("수출 감소 확률 (YoY < 0%)", f"{pred_prob * 100:.1f}%")
 st.sidebar.info(f"이진 분류 결과 (기준선 0.5): **{pred_class}**")
 
 # 5. 탭 구성
-tab1, tab2, tab3 = st.tabs(["📈 실제값 vs 예측값 비교", "📋 모델 평가 지표 & VIF", "🗂️ 병합 데이터 살펴보기"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🧊 3D 회귀 평면",
+    "📈 실제값 vs 예측값 비교",
+    "📋 모델 평가 지표 & VIF",
+    "🗂️ 병합 데이터 살펴보기"
+])
 
 with tab1:
+    st.subheader(f"다중 회귀 3D 평면 그래프 ({period_label})")
+    st.caption("단순 회귀가 2D 직선이라면, 독립변수가 2개인 다중 회귀는 3D 공간 위에 **사각형 모양의 평면(Plane)**으로 나타납니다.")
+    t_grid, fx_grid = np.meshgrid(
+        np.linspace(df["Effective_Tariff_Rate"].min(), df["Effective_Tariff_Rate"].max(), 20),
+        np.linspace(df["USD_KRW"].min(), df["USD_KRW"].max(), 20)
+    )
+    z_grid = lr_multi.coef_[0] * t_grid + lr_multi.coef_[1] * fx_grid + lr_multi.intercept_
+
+    fig3d = plt.figure(figsize=(8.5, 6))
+    ax3d = fig3d.add_subplot(111, projection="3d")
+    ax3d.scatter(X_m_tr[:, 0], X_m_tr[:, 1], y_reg_tr, color="#2b6cb0", s=45, alpha=0.8, label="Train Data")
+    ax3d.scatter(X_m_te[:, 0], X_m_te[:, 1], y_reg_te, color="#dd6b20", marker="^", s=65, alpha=0.95, label="Test Data")
+    ax3d.scatter([tariff_input], [fx_input], [pred_exp_m], color="black", s=120, zorder=10, label="Selected Point")
+    ax3d.plot_surface(t_grid, fx_grid, z_grid, alpha=0.35, color="#38a169", edgecolor="none")
+    ax3d.set_xlabel("Effective Tariff Rate (%)")
+    ax3d.set_ylabel("USD/KRW Exchange Rate")
+    ax3d.set_zlabel("Korea Exports to U.S. ($B)")
+    ax3d.view_init(elev=22, azim=-55)
+    ax3d.legend()
+    st.pyplot(fig3d)
+
+with tab2:
     st.caption(f"현재 분석 기간: **{period_label}** (학습 {len(y_reg_tr)}개월 / 평가 {len(y_reg_te)}개월)")
     col1, col2 = st.columns(2)
 
@@ -151,7 +185,7 @@ with tab1:
         ax2.grid(alpha=0.3)
         st.pyplot(fig2)
 
-with tab2:
+with tab3:
     st.subheader(f"테스트 데이터({len(y_reg_te)}개월) 기준 성능 비교")
     comp_df = pd.DataFrame({
         "모델": ["단순 회귀 (관세율)", "다중 회귀 (관세율 + 환율)"],
@@ -180,6 +214,6 @@ with tab2:
         )
         st.dataframe(cm_df)
 
-with tab3:
+with tab4:
     st.subheader(f"병합 데이터셋 ({period_label})")
     st.dataframe(df, use_container_width=True)
