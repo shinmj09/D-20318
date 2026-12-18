@@ -61,7 +61,7 @@ def calc_vif(X_df):
 st.sidebar.header("⚙️ 분석 설정")
 lag_k = st.sidebar.selectbox("시차(Lag) 개월 수 (t-k월 관세율)", [1, 2, 3], index=0)
 
-use_log = st.sidebar.toggle("로그 변환(Log-Log) 적용하기", value=False)
+use_log = st.sidebar.toggle("로그 변환(Log-Log) 적용하기", value=True)
 mode_label = "Log-Log (ln 변환)" if use_log else "Level-Level (원래 단위)"
 
 # 시차 변수 생성 (기간 필터링 전에 전체 시계열에서 shift 후 결측 제거)
