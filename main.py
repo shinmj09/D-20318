@@ -314,4 +314,4 @@ with tab3:
 with tab4:
     st.subheader(f"병합 데이터셋 ({period_label}, 시차 t-{lag_k} 포함)")
     st.dataframe(df, use_container_width=True)
-분석 중
+
