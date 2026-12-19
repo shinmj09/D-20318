@@ -3,16 +3,16 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split, KFold, cross_val_score
+from sklearn.model_selection import KFold, cross_val_score
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import (
-    r2_score, mean_absolute_error, mean_squared_error,
+    mean_absolute_error, mean_squared_error,
     accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
 )
 
 # 1. 페이지 설정
 st.set_page_config(
-    page_title="미국 관세율·환율·산업생산지수 vs 한국 대미 수출 회귀분석",
+    page_title="미국 관세율·환율·산업생산지수 vs 한국 대미 수출 회귀분석 (CV 전용)",
     page_icon="📊",
     layout="wide"
 )
@@ -23,7 +23,7 @@ st.markdown("""
 - **모델 2 (독립변수 2개):** 실효관세율 + 원/달러 환율 → **3D 평면**  
 - **모델 3 (독립변수 3개):** 실효관세율 + 원/달러 환율 + **미국 산업생산지수(INDPRO)** → **실제값 vs 예측값 산점도**  
 
-시차 변수(`t-k`)는 제거하고, 표본 수 부족에 따른 평가 흔들림을 보완하기 위해 **5-Fold 교차검증 평균 $R^2$**를 함께 제공합니다.
+단일 8:2 분할(`Test R²`)을 빼고, 전체 데이터 기반 회귀식·설명력($R^2$, Adjusted $R^2$)과 **K-Fold 교차검증 평균 $R^2$** 중심으로 깔끔하게 정리한 버전입니다.
 """)
 
 # 2. 데이터 불러오기 및 병합 (INDPRO.csv 자동 병합)
@@ -46,7 +46,6 @@ def load_data():
         st.stop()
 
     ip = pd.read_csv(indpro_path)
-    # FRED CSV 날짜 열 이름 자동 대응 (observation_date 또는 DATE)
     date_col = "observation_date" if "observation_date" in ip.columns else ip.columns[0]
     val_col = "INDPRO" if "INDPRO" in ip.columns else ip.columns[1]
     ip["YearMonth"] = ip[date_col].astype(str).str.slice(0, 7)
@@ -80,7 +79,7 @@ use_log = st.sidebar.toggle("로그 변환(Log-Log) 적용하기", value=True)
 mode_label = "Log-Log (ln 변환)" if use_log else "Level-Level (원래 단위)"
 cv_folds = st.sidebar.slider("교차검증 폴드 수 (K-Fold)", min_value=3, max_value=10, value=5, step=1)
 
-# 4. 기간별 독립 학습/평가 함수
+# 4. 기간별 독립 학습/평가 함수 (8:2 Test 분할 제거, 전체 데이터 + K-Fold CV 중심)
 def fit_period_models(df_base_all, is_recent=False):
     if is_recent:
         df = df_base_all[df_base_all["Year"] >= 2024].copy().reset_index(drop=True)
@@ -102,58 +101,48 @@ def fit_period_models(df_base_all, is_recent=False):
     y_raw = df["Export_USD_B"].values
     y_clf = df["Export_Decrease"].values
 
-    X1_tr, X1_te, X2_tr, X2_te, X3_tr, X3_te, y_tr, y_te, yr_tr, yr_te, yc_tr, yc_te = train_test_split(
-        X1, X2, X3, y, y_raw, y_clf, test_size=0.2, random_state=42
-    )
+    m1 = LinearRegression().fit(X1, y)
+    m2 = LinearRegression().fit(X2, y)
+    m3 = LinearRegression().fit(X3, y)
+    clf3 = LogisticRegression(random_state=42).fit(X3, y_clf)
 
-    m1 = LinearRegression().fit(X1_tr, y_tr)
-    m2 = LinearRegression().fit(X2_tr, y_tr)
-    m3 = LinearRegression().fit(X3_tr, y_tr)
-    clf3 = LogisticRegression(random_state=42).fit(X3_tr, yc_tr)
-
-    # K-Fold 교차검증 평균 R² (표본 부족으로 인한 분할 운 편차 완화)
+    # K-Fold 교차검증 평균 R²
     n_splits = min(cv_folds, len(df))
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
     cv1 = cross_val_score(LinearRegression(), X1, y, cv=kf, scoring="r2").mean()
     cv2 = cross_val_score(LinearRegression(), X2, y, cv=kf, scoring="r2").mean()
     cv3 = cross_val_score(LinearRegression(), X3, y, cv=kf, scoring="r2").mean()
 
-    def eval_m(model, X_full, X_te, y_te_s, y_te_r, p):
-        ps = model.predict(X_te)
-        r2_s = r2_score(y_te_s, ps)
-        # 전체 데이터 설명력 (In-Sample R² & Adjusted R²)
-        full_lr = LinearRegression().fit(X_full, y)
-        r2_in = full_lr.score(X_full, y)
+    def eval_m(model, X_full, p):
+        ps = model.predict(X_full)
+        r2_in = model.score(X_full, y)
         ar2_in = adj_r2(r2_in, len(y), p)
         pb = np.exp(ps) if use_log else ps
-        r2_b = r2_score(y_te_r, pb)
-        mae_b = mean_absolute_error(y_te_r, pb)
-        rmse_b = np.sqrt(mean_squared_error(y_te_r, pb))
+        mae_b = mean_absolute_error(y_raw, pb)
+        rmse_b = np.sqrt(mean_squared_error(y_raw, pb))
         return {
             "pred_s": ps, "pred_b": pb,
-            "r2": r2_s, "r2_in": r2_in, "ar2_in": ar2_in,
-            "r2_b": r2_b, "mae": mae_b, "rmse": rmse_b
+            "r2_in": r2_in, "ar2_in": ar2_in,
+            "mae": mae_b, "rmse": rmse_b
         }
 
-    e1 = eval_m(m1, X1, X1_te, y_te, yr_te, 1)
-    e2 = eval_m(m2, X2, X2_te, y_te, yr_te, 2)
-    e3 = eval_m(m3, X3, X3_te, y_te, yr_te, 3)
+    e1 = eval_m(m1, X1, 1)
+    e2 = eval_m(m2, X2, 2)
+    e3 = eval_m(m3, X3, 3)
 
-    pred_c = clf3.predict(X3_te)
+    pred_c = clf3.predict(X3)
     clf_res = {
-        "acc": accuracy_score(yc_te, pred_c),
-        "prec": precision_score(yc_te, pred_c, zero_division=0),
-        "rec": recall_score(yc_te, pred_c, zero_division=0),
-        "f1": f1_score(yc_te, pred_c, zero_division=0),
-        "cm": confusion_matrix(yc_te, pred_c)
+        "acc": accuracy_score(y_clf, pred_c),
+        "prec": precision_score(y_clf, pred_c, zero_division=0),
+        "rec": recall_score(y_clf, pred_c, zero_division=0),
+        "f1": f1_score(y_clf, pred_c, zero_division=0),
+        "cm": confusion_matrix(y_clf, pred_c)
     }
 
     return {
         "df": df,
         "X1": X1, "X2": X2, "X3": X3,
-        "X1_tr": X1_tr, "X1_te": X1_te,
-        "X2_tr": X2_tr, "X2_te": X2_te,
-        "y_tr": y_tr, "y_te": y_te, "yr_te": yr_te,
+        "y": y, "y_raw": y_raw,
         "m1": m1, "m2": m2, "m3": m3, "clf3": clf3,
         "e1": e1, "e2": e2, "e3": e3,
         "cv": (cv1, cv2, cv3), "n_splits": n_splits,
@@ -212,7 +201,6 @@ def render_period_view(res):
             "모델 3 (관세 + 환율 + INDPRO)"
         ],
         f"{res['n_splits']}-Fold 평균 R²": [f"{res['cv'][0]:.4f}", f"{res['cv'][1]:.4f}", f"{res['cv'][2]:.4f}"],
-        "8:2 Test R²": [f"{res['e1']['r2']:.4f}", f"{res['e2']['r2']:.4f}", f"{res['e3']['r2']:.4f}"],
         "전체 설명력 R²": [f"{res['e1']['r2_in']:.4f}", f"{res['e2']['r2_in']:.4f}", f"{res['e3']['r2_in']:.4f}"],
         "Adjusted R²": [f"{res['e1']['ar2_in']:.4f}", f"{res['e2']['ar2_in']:.4f}", f"{res['e3']['ar2_in']:.4f}"],
         "MAE ($B)": [f"{res['e1']['mae']:.3f}", f"{res['e2']['mae']:.3f}", f"{res['e3']['mae']:.3f}"],
@@ -227,8 +215,7 @@ def render_period_view(res):
         fig1, ax1 = plt.subplots(figsize=(5, 4.2))
         x_line = np.linspace(res["X1"].min(), res["X1"].max(), 100).reshape(-1, 1)
         y_line = res["m1"].predict(x_line)
-        ax1.scatter(res["X1_tr"], res["y_tr"], color="#2b6cb0", alpha=0.75, label="Train")
-        ax1.scatter(res["X1_te"], res["y_te"], color="#dd6b20", marker="^", s=55, label="Test")
+        ax1.scatter(res["X1"], res["y"], color="#2b6cb0", alpha=0.8, label="Data")
         ax1.plot(x_line, y_line, color="#e53e3e", linewidth=1.8, label="Line")
         ax1.set_xlabel("ln(Tariff)" if use_log else "Tariff (%)")
         ax1.set_ylabel("ln(Export $B)" if use_log else "Export ($B)")
@@ -245,8 +232,7 @@ def render_period_view(res):
         z_grid = res["m2"].coef_[0] * t_grid + res["m2"].coef_[1] * fx_grid + res["m2"].intercept_
         fig2 = plt.figure(figsize=(5.3, 4.4))
         ax2 = fig2.add_subplot(111, projection="3d")
-        ax2.scatter(res["X2_tr"][:, 0], res["X2_tr"][:, 1], res["y_tr"], color="#2b6cb0", s=32, alpha=0.8)
-        ax2.scatter(res["X2_te"][:, 0], res["X2_te"][:, 1], res["y_te"], color="#dd6b20", marker="^", s=50)
+        ax2.scatter(res["X2"][:, 0], res["X2"][:, 1], res["y"], color="#2b6cb0", s=34, alpha=0.85)
         ax2.plot_surface(t_grid, fx_grid, z_grid, alpha=0.35, color="#38a169", edgecolor="none")
         ax2.set_xlabel("ln(Tariff)" if use_log else "Tariff")
         ax2.set_ylabel("ln(FX)" if use_log else "FX")
@@ -257,11 +243,11 @@ def render_period_view(res):
 
     with col3:
         st.markdown("**③ 모델 3: +INDPRO (실제 vs 예측)**")
-        yr = res["yr_te"]
+        yr = res["y_raw"]
         p3b = res["e3"]["pred_b"]
         lims = [min(yr.min(), p3b.min()) - 1, max(yr.max(), p3b.max()) + 1]
         fig3, ax3 = plt.subplots(figsize=(5, 4.2))
-        ax3.scatter(yr, p3b, color="#805ad5", s=65, alpha=0.88, label="Test")
+        ax3.scatter(yr, p3b, color="#805ad5", s=55, alpha=0.85, label="Data")
         ax3.plot(lims, lims, "r--", linewidth=1.6, label="y=x")
         ax3.set_xlabel("Actual Export ($B)")
         ax3.set_ylabel("Predicted Export ($B)")
