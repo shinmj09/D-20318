@@ -22,7 +22,7 @@ st.markdown("""
 - **모델 2 (독립변수 2개):** 실효관세율 + 원/달러 환율 → **3D 평면**  
 - **모델 3 (독립변수 3개):** 실효관세율 + 원/달러 환율 + **미국 산업생산지수(INDPRO)** → **실제값 vs 예측값 산점도**  
 
-전체 데이터를 바탕으로 **설명력($R^2$, Adjusted $R^2$)과 오차(MAE, RMSE)** 중심으로 깔끔하게 정리한 버전입니다.
+사이드바에서 슬라이더를 움직이면 **예측값(빨간 점)과 과거 평균 대비 증감률**이 실시간으로 표시됩니다.
 """)
 
 # 2. 데이터 불러오기 및 병합 (INDPRO.csv 자동 병합)
@@ -158,30 +158,57 @@ ip_in = st.sidebar.slider("미국 산업생산지수 (INDPRO)", ip_min, ip_max, 
 
 def predict_sim(res):
     if use_log:
-        s1 = np.exp(res["m1"].predict([[np.log(tariff_in)]])[0])
-        s2 = np.exp(res["m2"].predict([[np.log(tariff_in), np.log(fx_in)]])[0])
-        s3 = np.exp(res["m3"].predict([[np.log(tariff_in), np.log(fx_in), np.log(ip_in)]])[0])
+        x1_in = np.log(tariff_in)
+        x2_in = np.log(fx_in)
+        x3_in = np.log(ip_in)
+        y1_s = res["m1"].predict([[x1_in]])[0]
+        y2_s = res["m2"].predict([[x1_in, x2_in]])[0]
+        y3_s = res["m3"].predict([[x1_in, x2_in, x3_in]])[0]
+        s1, s2, s3 = np.exp(y1_s), np.exp(y2_s), np.exp(y3_s)
     else:
-        s1 = res["m1"].predict([[tariff_in]])[0]
-        s2 = res["m2"].predict([[tariff_in, fx_in]])[0]
-        s3 = res["m3"].predict([[tariff_in, fx_in, ip_in]])[0]
-    return s1, s2, s3
+        x1_in, x2_in, x3_in = tariff_in, fx_in, ip_in
+        y1_s = res["m1"].predict([[x1_in]])[0]
+        y2_s = res["m2"].predict([[x1_in, x2_in]])[0]
+        y3_s = res["m3"].predict([[x1_in, x2_in, x3_in]])[0]
+        s1, s2, s3 = y1_s, y2_s, y3_s
+    return {
+        "x": (x1_in, x2_in, x3_in),
+        "y_s": (y1_s, y2_s, y3_s),
+        "exp": (s1, s2, s3)
+    }
 
-fs1, fs2, fs3 = predict_sim(res_full)
-rs1, rs2, rs3 = predict_sim(res_2024)
+sim_full = predict_sim(res_full)
+sim_2024 = predict_sim(res_2024)
 
 st.sidebar.markdown("**전체 기간 예상 수출액**")
-st.sidebar.write(f"M1: `${fs1:.2f}B` | M2: `${fs2:.2f}B` | M3: `${fs3:.2f}B`")
+st.sidebar.write(f"M1: `${sim_full['exp'][0]:.2f}B` | M2: `${sim_full['exp'][1]:.2f}B` | M3: `${sim_full['exp'][2]:.2f}B`")
 st.sidebar.markdown("**2024~ 예상 수출액**")
-st.sidebar.write(f"M1: `${rs1:.2f}B` | M2: `${rs2:.2f}B` | M3: `${rs3:.2f}B`")
+st.sidebar.write(f"M1: `${sim_2024['exp'][0]:.2f}B` | M2: `${sim_2024['exp'][1]:.2f}B` | M3: `${sim_2024['exp'][2]:.2f}B`")
 
 # 6. 화면 렌더링 함수
-def render_period_view(res):
+def render_period_view(res, sim):
     n = len(res["df"])
+    avg_exp = res["y_raw"].mean()
     st.caption(
         f"모드: **{mode_label}** | "
-        f"데이터 수: **{n}개월** (모델 1·2·3 동일 기준)"
+        f"데이터 수: **{n}개월** | "
+        f"해당 기간 평균 수출액: **${avg_exp:.2f}B**"
     )
+
+    # 예측 결과 st.metric 요약 (과거 평균 대비 증감)
+    mc1, mc2, mc3 = st.columns(3)
+    for col, label, pred_val in zip(
+        [mc1, mc2, mc3],
+        ["모델 1 예측 (관세)", "모델 2 예측 (관세+환율)", "모델 3 예측 (+INDPRO)"],
+        sim["exp"]
+    ):
+        diff = pred_val - avg_exp
+        pct = (diff / avg_exp) * 100
+        col.metric(
+            label=label,
+            value=f"${pred_val:.2f}B",
+            delta=f"{diff:+.2f}B ({pct:+.1f}%) vs 평균"
+        )
 
     comp_df = pd.DataFrame({
         "모델": [
@@ -196,15 +223,20 @@ def render_period_view(res):
     })
     st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
+    x1_in, x2_in, _ = sim["x"]
+    y1_s, y2_s, _ = sim["y_s"]
+    s1, s2, s3 = sim["exp"]
+
     col1, col2, col3 = st.columns(3)
 
     with col1:
         st.markdown("**① 모델 1: 관세 단독 (2D 직선)**")
         fig1, ax1 = plt.subplots(figsize=(5, 4.2))
-        x_line = np.linspace(res["X1"].min(), res["X1"].max(), 100).reshape(-1, 1)
+        x_line = np.linspace(min(res["X1"].min(), x1_in), max(res["X1"].max(), x1_in), 100).reshape(-1, 1)
         y_line = res["m1"].predict(x_line)
-        ax1.scatter(res["X1"], res["y"], color="#2b6cb0", alpha=0.8, label="Data")
+        ax1.scatter(res["X1"], res["y"], color="#2b6cb0", alpha=0.75, label="Data")
         ax1.plot(x_line, y_line, color="#e53e3e", linewidth=1.8, label="Line")
+        ax1.scatter([x1_in], [y1_s], color="#e53e3e", s=95, edgecolor="white", linewidth=1.2, zorder=5, label=f"Pred: ${s1:.2f}B")
         ax1.set_xlabel("ln(Tariff)" if use_log else "Tariff (%)")
         ax1.set_ylabel("ln(Export $B)" if use_log else "Export ($B)")
         ax1.set_title(f"R²={res['e1']['r2_in']:.3f} | RMSE=${res['e1']['rmse']:.2f}B")
@@ -214,18 +246,20 @@ def render_period_view(res):
     with col2:
         st.markdown("**② 모델 2: 관세 + 환율 (3D 평면)**")
         t_grid, fx_grid = np.meshgrid(
-            np.linspace(res["X2"][:, 0].min(), res["X2"][:, 0].max(), 16),
-            np.linspace(res["X2"][:, 1].min(), res["X2"][:, 1].max(), 16)
+            np.linspace(min(res["X2"][:, 0].min(), x1_in), max(res["X2"][:, 0].max(), x1_in), 16),
+            np.linspace(min(res["X2"][:, 1].min(), x2_in), max(res["X2"][:, 1].max(), x2_in), 16)
         )
         z_grid = res["m2"].coef_[0] * t_grid + res["m2"].coef_[1] * fx_grid + res["m2"].intercept_
         fig2 = plt.figure(figsize=(5.3, 4.4))
         ax2 = fig2.add_subplot(111, projection="3d")
-        ax2.scatter(res["X2"][:, 0], res["X2"][:, 1], res["y"], color="#2b6cb0", s=34, alpha=0.85)
-        ax2.plot_surface(t_grid, fx_grid, z_grid, alpha=0.35, color="#38a169", edgecolor="none")
+        ax2.scatter(res["X2"][:, 0], res["X2"][:, 1], res["y"], color="#2b6cb0", s=30, alpha=0.75, label="Data")
+        ax2.plot_surface(t_grid, fx_grid, z_grid, alpha=0.32, color="#38a169", edgecolor="none")
+        ax2.scatter([x1_in], [x2_in], [y2_s], color="#e53e3e", s=95, edgecolor="white", linewidth=1.2, zorder=5, label=f"Pred: ${s2:.2f}B")
         ax2.set_xlabel("ln(Tariff)" if use_log else "Tariff")
         ax2.set_ylabel("ln(FX)" if use_log else "FX")
         ax2.set_zlabel("ln(Exp)" if use_log else "Exp($B)")
         ax2.set_title(f"R²={res['e2']['r2_in']:.3f} | RMSE=${res['e2']['rmse']:.2f}B")
+        ax2.legend()
         ax2.view_init(elev=22, azim=-55)
         st.pyplot(fig2)
 
@@ -233,10 +267,13 @@ def render_period_view(res):
         st.markdown("**③ 모델 3: +INDPRO (실제 vs 예측)**")
         yr = res["y_raw"]
         p3b = res["e3"]["pred_b"]
-        lims = [min(yr.min(), p3b.min()) - 1, max(yr.max(), p3b.max()) + 1]
+        low_lim = min(yr.min(), p3b.min(), s3) - 1
+        high_lim = max(yr.max(), p3b.max(), s3) + 1
+        lims = [low_lim, high_lim]
         fig3, ax3 = plt.subplots(figsize=(5, 4.2))
-        ax3.scatter(yr, p3b, color="#805ad5", s=55, alpha=0.85, label="Data")
-        ax3.plot(lims, lims, "r--", linewidth=1.6, label="y=x")
+        ax3.scatter(yr, p3b, color="#805ad5", s=50, alpha=0.78, label="Data")
+        ax3.plot(lims, lims, "r--", linewidth=1.5, label="y=x")
+        ax3.scatter([s3], [s3], color="#e53e3e", s=95, edgecolor="white", linewidth=1.2, zorder=5, label=f"Pred: ${s3:.2f}B")
         ax3.set_xlabel("Actual Export ($B)")
         ax3.set_ylabel("Predicted Export ($B)")
         ax3.set_title(f"R²={res['e3']['r2_in']:.3f} | RMSE=${res['e3']['rmse']:.2f}B")
@@ -280,11 +317,11 @@ tab_full, tab_2024, tab_data = st.tabs([
 
 with tab_full:
     st.subheader(f"버전 1 — 전체 기간 ({min_ym} ~ {max_ym})")
-    render_period_view(res_full)
+    render_period_view(res_full, sim_full)
 
 with tab_2024:
     st.subheader(f"버전 2 — 최근 변동기 (2024-01 ~ {max_ym})")
-    render_period_view(res_2024)
+    render_period_view(res_2024, sim_2024)
 
 with tab_data:
     st.subheader("병합된 전체 기간 데이터셋 (INDPRO 포함)")
