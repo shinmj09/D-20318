@@ -3,7 +3,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, KFold, cross_val_score
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import (
     r2_score, mean_absolute_error, mean_squared_error,
@@ -12,21 +12,21 @@ from sklearn.metrics import (
 
 # 1. 페이지 설정
 st.set_page_config(
-    page_title="미국 관세율·환율·시차 vs 한국 대미 수출 회귀분석 (기간별 비교)",
+    page_title="미국 관세율·환율·산업생산지수 vs 한국 대미 수출 회귀분석",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("📊 미국 실효관세율·원/달러 환율·시차 변수와 한국 대미 수출액 회귀분석")
+st.title("📊 미국 실효관세율·원/달러 환율·미국 산업생산지수(INDPRO)와 한국 대미 수출액 분석")
 st.markdown("""
-- **모델 1 (독립변수 1개):** 관세율 단독 (원본 데이터 그대로 사용) → **2D 직선**  
-- **모델 2 (독립변수 2개):** 관세율 + 환율 (원본 데이터 그대로 사용) → **3D 평면**  
-- **모델 3 (독립변수 3개):** 관세율 + 환율 + 시차 관세율($t-k$) (모델 3에만 시차 결측 제거 적용) → **4차원 초평면 (실제값 vs 예측값 산점도)**  
+- **모델 1 (독립변수 1개):** 실효관세율 단독 → **2D 직선**  
+- **모델 2 (독립변수 2개):** 실효관세율 + 원/달러 환율 → **3D 평면**  
+- **모델 3 (독립변수 3개):** 실효관세율 + 원/달러 환율 + **미국 산업생산지수(INDPRO)** → **실제값 vs 예측값 산점도**  
 
-위 3가지 모델을 **전체 기간(원본)**과 **2024년 이후(최근 변동기)** 두 버전으로 각각 독립적으로 학습·비교합니다.
+시차 변수(`t-k`)는 제거하고, 표본 수 부족에 따른 평가 흔들림을 보완하기 위해 **5-Fold 교차검증 평균 $R^2$**를 함께 제공합니다.
 """)
 
-# 2. 데이터 불러오기
+# 2. 데이터 불러오기 및 병합 (INDPRO.csv 자동 병합)
 @st.cache_data
 def load_data():
     base_dir = Path(__file__).parent
@@ -39,7 +39,24 @@ def load_data():
         fx["YearMonth"] = fx["observation_date"].str.slice(0, 7)
         fx = fx.rename(columns={"DEXKOUS": "USD_KRW"}).dropna(subset=["USD_KRW"])[["YearMonth", "USD_KRW"]]
         df_base = pd.merge(df_raw, fx, on="YearMonth", how="inner")
-    return df_base.sort_values("YearMonth").reset_index(drop=True)
+
+    indpro_path = base_dir / "INDPRO.csv"
+    if not indpro_path.exists():
+        st.error("저장소에 `INDPRO.csv` 파일이 없습니다. FRED에서 내려받은 `INDPRO.csv`를 업로드해 주세요.")
+        st.stop()
+
+    ip = pd.read_csv(indpro_path)
+    # FRED CSV 날짜 열 이름 자동 대응 (observation_date 또는 DATE)
+    date_col = "observation_date" if "observation_date" in ip.columns else ip.columns[0]
+    val_col = "INDPRO" if "INDPRO" in ip.columns else ip.columns[1]
+    ip["YearMonth"] = ip[date_col].astype(str).str.slice(0, 7)
+    ip["INDPRO"] = pd.to_numeric(ip[val_col], errors="coerce")
+    ip = ip.dropna(subset=["INDPRO"])[["YearMonth", "INDPRO"]]
+
+    df_merged = pd.merge(df_base, ip, on="YearMonth", how="inner")
+    if "Year" not in df_merged.columns:
+        df_merged["Year"] = df_merged["YearMonth"].str.slice(0, 4).astype(int)
+    return df_merged.sort_values("YearMonth").reset_index(drop=True)
 
 df_all = load_data()
 
@@ -59,98 +76,89 @@ def calc_vif(X_df):
 
 # 3. 사이드바 설정
 st.sidebar.header("⚙️ 분석 설정")
-lag_k = st.sidebar.selectbox("모델 3 시차(Lag) 개월 수 (t-k월 관세율)", [1, 2, 3], index=0)
 use_log = st.sidebar.toggle("로그 변환(Log-Log) 적용하기", value=True)
 mode_label = "Log-Log (ln 변환)" if use_log else "Level-Level (원래 단위)"
-lag_col = f"Tariff_Lag{lag_k}"
+cv_folds = st.sidebar.slider("교차검증 폴드 수 (K-Fold)", min_value=3, max_value=10, value=5, step=1)
 
 # 4. 기간별 독립 학습/평가 함수
-# (모델 1·2는 시차 결측 제거 전 원본 데이터 사용, 모델 3만 시차 결측 제거 데이터 사용)
 def fit_period_models(df_base_all, is_recent=False):
-    # 전체 시계열에서 미리 시차 열 생성 (2024년 필터링 시 2024-01의 직전 달을 2023-12에서 가져오기 위함)
-    df_with_lag = df_base_all.copy()
-    df_with_lag[lag_col] = df_with_lag["Effective_Tariff_Rate"].shift(lag_k)
-
     if is_recent:
-        df_12 = df_base_all[df_base_all["Year"] >= 2024].copy().reset_index(drop=True)
-        df_3 = df_with_lag[df_with_lag["Year"] >= 2024].dropna(subset=[lag_col]).copy().reset_index(drop=True)
+        df = df_base_all[df_base_all["Year"] >= 2024].copy().reset_index(drop=True)
     else:
-        df_12 = df_base_all.copy().reset_index(drop=True)
-        df_3 = df_with_lag.dropna(subset=[lag_col]).copy().reset_index(drop=True)
+        df = df_base_all.copy().reset_index(drop=True)
 
     if use_log:
-        df_12 = df_12[
-            (df_12["Effective_Tariff_Rate"] > 0)
-            & (df_12["USD_KRW"] > 0)
-            & (df_12["Export_USD_B"] > 0)
-        ].copy().reset_index(drop=True)
-        df_3 = df_3[
-            (df_3["Effective_Tariff_Rate"] > 0)
-            & (df_3["USD_KRW"] > 0)
-            & (df_3[lag_col] > 0)
-            & (df_3["Export_USD_B"] > 0)
+        df = df[
+            (df["Effective_Tariff_Rate"] > 0)
+            & (df["USD_KRW"] > 0)
+            & (df["INDPRO"] > 0)
+            & (df["Export_USD_B"] > 0)
         ].copy().reset_index(drop=True)
 
-    # 모델 1 & 모델 2 (시차 미적용 원본 데이터셋 기준)
-    X1 = np.log(df_12[["Effective_Tariff_Rate"]].values) if use_log else df_12[["Effective_Tariff_Rate"]].values
-    X2 = np.log(df_12[["Effective_Tariff_Rate", "USD_KRW"]].values) if use_log else df_12[["Effective_Tariff_Rate", "USD_KRW"]].values
-    y12 = np.log(df_12["Export_USD_B"].values) if use_log else df_12["Export_USD_B"].values
-    y12_raw = df_12["Export_USD_B"].values
+    X1 = np.log(df[["Effective_Tariff_Rate"]].values) if use_log else df[["Effective_Tariff_Rate"]].values
+    X2 = np.log(df[["Effective_Tariff_Rate", "USD_KRW"]].values) if use_log else df[["Effective_Tariff_Rate", "USD_KRW"]].values
+    X3 = np.log(df[["Effective_Tariff_Rate", "USD_KRW", "INDPRO"]].values) if use_log else df[["Effective_Tariff_Rate", "USD_KRW", "INDPRO"]].values
+    y = np.log(df["Export_USD_B"].values) if use_log else df["Export_USD_B"].values
+    y_raw = df["Export_USD_B"].values
+    y_clf = df["Export_Decrease"].values
 
-    X1_tr, X1_te, X2_tr, X2_te, y12_tr, y12_te, y12r_tr, y12r_te = train_test_split(
-        X1, X2, y12, y12_raw, test_size=0.2, random_state=42
+    X1_tr, X1_te, X2_tr, X2_te, X3_tr, X3_te, y_tr, y_te, yr_tr, yr_te, yc_tr, yc_te = train_test_split(
+        X1, X2, X3, y, y_raw, y_clf, test_size=0.2, random_state=42
     )
 
-    m1 = LinearRegression().fit(X1_tr, y12_tr)
-    m2 = LinearRegression().fit(X2_tr, y12_tr)
+    m1 = LinearRegression().fit(X1_tr, y_tr)
+    m2 = LinearRegression().fit(X2_tr, y_tr)
+    m3 = LinearRegression().fit(X3_tr, y_tr)
+    clf3 = LogisticRegression(random_state=42).fit(X3_tr, yc_tr)
 
-    # 모델 3 (시차 적용 데이터셋 기준)
-    X3 = np.log(df_3[["Effective_Tariff_Rate", "USD_KRW", lag_col]].values) if use_log else df_3[["Effective_Tariff_Rate", "USD_KRW", lag_col]].values
-    y3 = np.log(df_3["Export_USD_B"].values) if use_log else df_3["Export_USD_B"].values
-    y3_raw = df_3["Export_USD_B"].values
-    y3_clf = df_3["Export_Decrease"].values
+    # K-Fold 교차검증 평균 R² (표본 부족으로 인한 분할 운 편차 완화)
+    n_splits = min(cv_folds, len(df))
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
+    cv1 = cross_val_score(LinearRegression(), X1, y, cv=kf, scoring="r2").mean()
+    cv2 = cross_val_score(LinearRegression(), X2, y, cv=kf, scoring="r2").mean()
+    cv3 = cross_val_score(LinearRegression(), X3, y, cv=kf, scoring="r2").mean()
 
-    X3_tr, X3_te, y3_tr, y3_te, y3r_tr, y3r_te, y3c_tr, y3c_te = train_test_split(
-        X3, y3, y3_raw, y3_clf, test_size=0.2, random_state=42
-    )
-
-    m3 = LinearRegression().fit(X3_tr, y3_tr)
-    clf3 = LogisticRegression(random_state=42).fit(X3_tr, y3c_tr)
-
-    def eval_m(model, X_te, y_te_s, y_te_r, p):
+    def eval_m(model, X_full, X_te, y_te_s, y_te_r, p):
         ps = model.predict(X_te)
         r2_s = r2_score(y_te_s, ps)
-        ar2_s = adj_r2(r2_s, len(y_te_s), p)
+        # 전체 데이터 설명력 (In-Sample R² & Adjusted R²)
+        full_lr = LinearRegression().fit(X_full, y)
+        r2_in = full_lr.score(X_full, y)
+        ar2_in = adj_r2(r2_in, len(y), p)
         pb = np.exp(ps) if use_log else ps
         r2_b = r2_score(y_te_r, pb)
         mae_b = mean_absolute_error(y_te_r, pb)
         rmse_b = np.sqrt(mean_squared_error(y_te_r, pb))
-        return {"pred_s": ps, "pred_b": pb, "r2": r2_s, "ar2": ar2_s, "r2_b": r2_b, "mae": mae_b, "rmse": rmse_b}
+        return {
+            "pred_s": ps, "pred_b": pb,
+            "r2": r2_s, "r2_in": r2_in, "ar2_in": ar2_in,
+            "r2_b": r2_b, "mae": mae_b, "rmse": rmse_b
+        }
 
-    e1 = eval_m(m1, X1_te, y12_te, y12r_te, 1)
-    e2 = eval_m(m2, X2_te, y12_te, y12r_te, 2)
-    e3 = eval_m(m3, X3_te, y3_te, y3r_te, 3)
+    e1 = eval_m(m1, X1, X1_te, y_te, yr_te, 1)
+    e2 = eval_m(m2, X2, X2_te, y_te, yr_te, 2)
+    e3 = eval_m(m3, X3, X3_te, y_te, yr_te, 3)
 
     pred_c = clf3.predict(X3_te)
     clf_res = {
-        "acc": accuracy_score(y3c_te, pred_c),
-        "prec": precision_score(y3c_te, pred_c, zero_division=0),
-        "rec": recall_score(y3c_te, pred_c, zero_division=0),
-        "f1": f1_score(y3c_te, pred_c, zero_division=0),
-        "cm": confusion_matrix(y3c_te, pred_c)
+        "acc": accuracy_score(yc_te, pred_c),
+        "prec": precision_score(yc_te, pred_c, zero_division=0),
+        "rec": recall_score(yc_te, pred_c, zero_division=0),
+        "f1": f1_score(yc_te, pred_c, zero_division=0),
+        "cm": confusion_matrix(yc_te, pred_c)
     }
 
     return {
-        "df_12": df_12, "df_3": df_3,
+        "df": df,
         "X1": X1, "X2": X2, "X3": X3,
         "X1_tr": X1_tr, "X1_te": X1_te,
         "X2_tr": X2_tr, "X2_te": X2_te,
-        "y12_tr": y12_tr, "y12_te": y12_te, "y12r_te": y12r_te,
-        "y3_tr": y3_tr, "y3_te": y3_te, "y3r_te": y3r_te,
+        "y_tr": y_tr, "y_te": y_te, "yr_te": yr_te,
         "m1": m1, "m2": m2, "m3": m3, "clf3": clf3,
         "e1": e1, "e2": e2, "e3": e3,
+        "cv": (cv1, cv2, cv3), "n_splits": n_splits,
         "clf_res": clf_res,
-        "vifs3": calc_vif(df_3[["Effective_Tariff_Rate", "USD_KRW", lag_col]])
+        "vifs3": calc_vif(df[["Effective_Tariff_Rate", "USD_KRW", "INDPRO"]])
     }
 
 res_full = fit_period_models(df_all, is_recent=False)
@@ -159,22 +167,25 @@ res_2024 = fit_period_models(df_all, is_recent=True)
 min_ym = df_all["YearMonth"].min()
 max_ym = df_all["YearMonth"].max()
 
-# 5. 사이드바 시뮬레이터 (전체 기간 기준 / 2024 이후 기준 동시 표시)
+# 5. 사이드바 시뮬레이터
 st.sidebar.divider()
 st.sidebar.header("🎛️ 예측 시뮬레이터")
-tariff_in = st.sidebar.slider("당월 실효관세율 (%)", 0.5, 20.0, 5.0, 0.1)
-fx_in = st.sidebar.slider("당월 원/달러 환율 (원)", 1100, 1600, 1380, 10)
-lag_in = st.sidebar.slider(f"{lag_k}개월 전 실효관세율 (%)", 0.5, 20.0, 4.5, 0.1)
+tariff_in = st.sidebar.slider("실효관세율 (%)", 0.5, 20.0, 5.0, 0.1)
+fx_in = st.sidebar.slider("원/달러 환율 (원)", 1100, 1600, 1380, 10)
+ip_default = float(round(df_all["INDPRO"].iloc[-1], 1))
+ip_min = float(np.floor(df_all["INDPRO"].min() - 5))
+ip_max = float(np.ceil(df_all["INDPRO"].max() + 5))
+ip_in = st.sidebar.slider("미국 산업생산지수 (INDPRO)", ip_min, ip_max, ip_default, 0.5)
 
 def predict_sim(res):
     if use_log:
         s1 = np.exp(res["m1"].predict([[np.log(tariff_in)]])[0])
         s2 = np.exp(res["m2"].predict([[np.log(tariff_in), np.log(fx_in)]])[0])
-        s3 = np.exp(res["m3"].predict([[np.log(tariff_in), np.log(fx_in), np.log(lag_in)]])[0])
+        s3 = np.exp(res["m3"].predict([[np.log(tariff_in), np.log(fx_in), np.log(ip_in)]])[0])
     else:
         s1 = res["m1"].predict([[tariff_in]])[0]
         s2 = res["m2"].predict([[tariff_in, fx_in]])[0]
-        s3 = res["m3"].predict([[tariff_in, fx_in, lag_in]])[0]
+        s3 = res["m3"].predict([[tariff_in, fx_in, ip_in]])[0]
     return s1, s2, s3
 
 fs1, fs2, fs3 = predict_sim(res_full)
@@ -185,30 +196,30 @@ st.sidebar.write(f"M1: `${fs1:.2f}B` | M2: `${fs2:.2f}B` | M3: `${fs3:.2f}B`")
 st.sidebar.markdown("**2024~ 예상 수출액**")
 st.sidebar.write(f"M1: `${rs1:.2f}B` | M2: `${rs2:.2f}B` | M3: `${rs3:.2f}B`")
 
-# 6. 화면 렌더링 함수 (전체 기간 / 2024~ 각각 동일 구조로 출력)
-def render_period_view(res, title_label):
+# 6. 화면 렌더링 함수
+def render_period_view(res):
+    n = len(res["df"])
     st.caption(
         f"모드: **{mode_label}** | "
-        f"모델 1·2 데이터: **{len(res['df_12'])}개월** (시차 미적용 원본) | "
-        f"모델 3 데이터: **{len(res['df_3'])}개월** (t-{lag_k} 시차 적용)"
+        f"데이터 수: **{n}개월** (모델 1·2·3 동일 기준) | "
+        f"교차검증: **{res['n_splits']}-Fold**"
     )
 
-    # (1) 평가 지표 표
     comp_df = pd.DataFrame({
         "모델": [
-            f"모델 1 (관세 단독, n={len(res['df_12'])})",
-            f"모델 2 (관세+환율, n={len(res['df_12'])})",
-            f"모델 3 (관세+환율+t-{lag_k}관세, n={len(res['df_3'])})"
+            "모델 1 (관세 단독)",
+            "모델 2 (관세 + 환율)",
+            "모델 3 (관세 + 환율 + INDPRO)"
         ],
-        "Test R²": [f"{res['e1']['r2']:.4f}", f"{res['e2']['r2']:.4f}", f"{res['e3']['r2']:.4f}"],
-        "Adjusted R²": [f"{res['e1']['ar2']:.4f}", f"{res['e2']['ar2']:.4f}", f"{res['e3']['ar2']:.4f}"],
-        "원래 단위($B) R²": [f"{res['e1']['r2_b']:.4f}", f"{res['e2']['r2_b']:.4f}", f"{res['e3']['r2_b']:.4f}"],
+        f"{res['n_splits']}-Fold 평균 R²": [f"{res['cv'][0]:.4f}", f"{res['cv'][1]:.4f}", f"{res['cv'][2]:.4f}"],
+        "8:2 Test R²": [f"{res['e1']['r2']:.4f}", f"{res['e2']['r2']:.4f}", f"{res['e3']['r2']:.4f}"],
+        "전체 설명력 R²": [f"{res['e1']['r2_in']:.4f}", f"{res['e2']['r2_in']:.4f}", f"{res['e3']['r2_in']:.4f}"],
+        "Adjusted R²": [f"{res['e1']['ar2_in']:.4f}", f"{res['e2']['ar2_in']:.4f}", f"{res['e3']['ar2_in']:.4f}"],
         "MAE ($B)": [f"{res['e1']['mae']:.3f}", f"{res['e2']['mae']:.3f}", f"{res['e3']['mae']:.3f}"],
         "RMSE ($B)": [f"{res['e1']['rmse']:.3f}", f"{res['e2']['rmse']:.3f}", f"{res['e3']['rmse']:.3f}"]
     })
     st.dataframe(comp_df, use_container_width=True, hide_index=True)
 
-    # (2) 3개 모델 시각화 (1변수 2D 직선, 2변수 3D 평면, 3변수 산점도)
     col1, col2, col3 = st.columns(3)
 
     with col1:
@@ -216,12 +227,12 @@ def render_period_view(res, title_label):
         fig1, ax1 = plt.subplots(figsize=(5, 4.2))
         x_line = np.linspace(res["X1"].min(), res["X1"].max(), 100).reshape(-1, 1)
         y_line = res["m1"].predict(x_line)
-        ax1.scatter(res["X1_tr"], res["y12_tr"], color="#2b6cb0", alpha=0.75, label="Train")
-        ax1.scatter(res["X1_te"], res["y12_te"], color="#dd6b20", marker="^", s=55, label="Test")
+        ax1.scatter(res["X1_tr"], res["y_tr"], color="#2b6cb0", alpha=0.75, label="Train")
+        ax1.scatter(res["X1_te"], res["y_te"], color="#dd6b20", marker="^", s=55, label="Test")
         ax1.plot(x_line, y_line, color="#e53e3e", linewidth=1.8, label="Line")
         ax1.set_xlabel("ln(Tariff)" if use_log else "Tariff (%)")
         ax1.set_ylabel("ln(Export $B)" if use_log else "Export ($B)")
-        ax1.set_title(f"R²={res['e1']['r2']:.3f} | RMSE=${res['e1']['rmse']:.2f}B")
+        ax1.set_title(f"CV R²={res['cv'][0]:.3f} | RMSE=${res['e1']['rmse']:.2f}B")
         ax1.legend(); ax1.grid(alpha=0.3)
         st.pyplot(fig1)
 
@@ -234,46 +245,45 @@ def render_period_view(res, title_label):
         z_grid = res["m2"].coef_[0] * t_grid + res["m2"].coef_[1] * fx_grid + res["m2"].intercept_
         fig2 = plt.figure(figsize=(5.3, 4.4))
         ax2 = fig2.add_subplot(111, projection="3d")
-        ax2.scatter(res["X2_tr"][:, 0], res["X2_tr"][:, 1], res["y12_tr"], color="#2b6cb0", s=32, alpha=0.8)
-        ax2.scatter(res["X2_te"][:, 0], res["X2_te"][:, 1], res["y12_te"], color="#dd6b20", marker="^", s=50)
+        ax2.scatter(res["X2_tr"][:, 0], res["X2_tr"][:, 1], res["y_tr"], color="#2b6cb0", s=32, alpha=0.8)
+        ax2.scatter(res["X2_te"][:, 0], res["X2_te"][:, 1], res["y_te"], color="#dd6b20", marker="^", s=50)
         ax2.plot_surface(t_grid, fx_grid, z_grid, alpha=0.35, color="#38a169", edgecolor="none")
         ax2.set_xlabel("ln(Tariff)" if use_log else "Tariff")
         ax2.set_ylabel("ln(FX)" if use_log else "FX")
         ax2.set_zlabel("ln(Exp)" if use_log else "Exp($B)")
-        ax2.set_title(f"R²={res['e2']['r2']:.3f} | RMSE=${res['e2']['rmse']:.2f}B")
+        ax2.set_title(f"CV R²={res['cv'][1]:.3f} | RMSE=${res['e2']['rmse']:.2f}B")
         ax2.view_init(elev=22, azim=-55)
         st.pyplot(fig2)
 
     with col3:
-        st.markdown(f"**③ 모델 3: +t-{lag_k}관세 (초평면 → 산점도)**")
-        y3r = res["y3r_te"]
+        st.markdown("**③ 모델 3: +INDPRO (실제 vs 예측)**")
+        yr = res["yr_te"]
         p3b = res["e3"]["pred_b"]
-        lims = [min(y3r.min(), p3b.min()) - 1, max(y3r.max(), p3b.max()) + 1]
+        lims = [min(yr.min(), p3b.min()) - 1, max(yr.max(), p3b.max()) + 1]
         fig3, ax3 = plt.subplots(figsize=(5, 4.2))
-        ax3.scatter(y3r, p3b, color="#805ad5", s=65, alpha=0.88, label="Test")
+        ax3.scatter(yr, p3b, color="#805ad5", s=65, alpha=0.88, label="Test")
         ax3.plot(lims, lims, "r--", linewidth=1.6, label="y=x")
         ax3.set_xlabel("Actual Export ($B)")
         ax3.set_ylabel("Predicted Export ($B)")
-        ax3.set_title(f"R²={res['e3']['r2']:.3f} | RMSE=${res['e3']['rmse']:.2f}B")
+        ax3.set_title(f"CV R²={res['cv'][2]:.3f} | RMSE=${res['e3']['rmse']:.2f}B")
         ax3.set_xlim(lims); ax3.set_ylim(lims)
         ax3.legend(); ax3.grid(alpha=0.3)
         st.pyplot(fig3)
 
-    # (3) 회귀식 & VIF & 로지스틱
     c_left, c_right = st.columns(2)
     with c_left:
-        st.markdown("#### 회귀식 및 모델 3 VIF")
+        st.markdown("#### 회귀식 및 모델 3 VIF (다중공선성)")
         m1, m2, m3 = res["m1"], res["m2"], res["m3"]
         st.write(f"- **모델 1:** `y = {m1.coef_[0]:.4f}·관세 + {m1.intercept_:.4f}`")
         st.write(f"- **모델 2:** `y = {m2.coef_[0]:.4f}·관세 + {m2.coef_[1]:.4f}·환율 + {m2.intercept_:.4f}`")
-        st.write(f"- **모델 3:** `y = {m3.coef_[0]:.4f}·관세 + {m3.coef_[1]:.4f}·환율 + {m3.coef_[2]:.4f}·t-{lag_k}관세 + {m3.intercept_:.4f}`")
+        st.write(f"- **모델 3:** `y = {m3.coef_[0]:.4f}·관세 + {m3.coef_[1]:.4f}·환율 + {m3.coef_[2]:.4f}·INDPRO + {m3.intercept_:.4f}`")
         vifs = res["vifs3"]
         st.write(
-            f"- **모델 3 VIF (관세 / 환율 / t-{lag_k}관세):** "
-            f"`{vifs['Effective_Tariff_Rate']:.3f}` / `{vifs['USD_KRW']:.3f}` / `{vifs[lag_col]:.3f}`"
+            f"- **모델 3 VIF (관세 / 환율 / INDPRO):** "
+            f"`{vifs['Effective_Tariff_Rate']:.3f}` / `{vifs['USD_KRW']:.3f}` / `{vifs['INDPRO']:.3f}`"
         )
         if max(vifs.values()) >= 10:
-            st.warning("당월 관세율과 시차 관세율의 상관관계가 높아 VIF가 10 이상입니다.")
+            st.warning("독립변수 간 상관관계가 높아 VIF가 10 이상입니다.")
 
     with c_right:
         st.markdown("#### 로지스틱 회귀 (모델 3 기준)")
@@ -287,7 +297,7 @@ def render_period_view(res, title_label):
         )
         st.dataframe(cm_df)
 
-# 7. 메인 탭: 원본 전체 기간 vs 2024년 이후 각각 분리 표시
+# 7. 메인 탭
 tab_full, tab_2024, tab_data = st.tabs([
     f"🌐 버전 1: 전체 기간 ({min_ym} ~ {max_ym})",
     f"📅 버전 2: 최근 변동기 (2024-01 ~ {max_ym})",
@@ -296,14 +306,12 @@ tab_full, tab_2024, tab_data = st.tabs([
 
 with tab_full:
     st.subheader(f"버전 1 — 전체 기간 ({min_ym} ~ {max_ym})")
-    render_period_view(res_full, "전체 기간")
+    render_period_view(res_full)
 
 with tab_2024:
     st.subheader(f"버전 2 — 최근 변동기 (2024-01 ~ {max_ym})")
-    render_period_view(res_2024, "2024년 이후")
+    render_period_view(res_2024)
 
 with tab_data:
-    st.subheader("전체 기간 데이터셋 (시차 열 포함)")
-    df_show = df_all.copy()
-    df_show[lag_col] = df_show["Effective_Tariff_Rate"].shift(lag_k)
-    st.dataframe(df_show, use_container_width=True)
+    st.subheader("병합된 전체 기간 데이터셋 (INDPRO 포함)")
+    st.dataframe(df_all, use_container_width=True)
