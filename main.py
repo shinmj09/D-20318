@@ -3,7 +3,6 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from sklearn.model_selection import KFold, cross_val_score
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import (
     mean_absolute_error, mean_squared_error,
@@ -12,7 +11,7 @@ from sklearn.metrics import (
 
 # 1. 페이지 설정
 st.set_page_config(
-    page_title="미국 관세율·환율·산업생산지수 vs 한국 대미 수출 회귀분석 (CV 전용)",
+    page_title="미국 관세율·환율·산업생산지수 vs 한국 대미 수출 회귀분석",
     page_icon="📊",
     layout="wide"
 )
@@ -23,7 +22,7 @@ st.markdown("""
 - **모델 2 (독립변수 2개):** 실효관세율 + 원/달러 환율 → **3D 평면**  
 - **모델 3 (독립변수 3개):** 실효관세율 + 원/달러 환율 + **미국 산업생산지수(INDPRO)** → **실제값 vs 예측값 산점도**  
 
-단일 8:2 분할(`Test R²`)을 빼고, 전체 데이터 기반 회귀식·설명력($R^2$, Adjusted $R^2$)과 **K-Fold 교차검증 평균 $R^2$** 중심으로 깔끔하게 정리한 버전입니다.
+전체 데이터를 바탕으로 **설명력($R^2$, Adjusted $R^2$)과 오차(MAE, RMSE)** 중심으로 깔끔하게 정리한 버전입니다.
 """)
 
 # 2. 데이터 불러오기 및 병합 (INDPRO.csv 자동 병합)
@@ -77,9 +76,8 @@ def calc_vif(X_df):
 st.sidebar.header("⚙️ 분석 설정")
 use_log = st.sidebar.toggle("로그 변환(Log-Log) 적용하기", value=True)
 mode_label = "Log-Log (ln 변환)" if use_log else "Level-Level (원래 단위)"
-cv_folds = st.sidebar.slider("교차검증 폴드 수 (K-Fold)", min_value=3, max_value=10, value=5, step=1)
 
-# 4. 기간별 독립 학습/평가 함수 (8:2 Test 분할 제거, 전체 데이터 + K-Fold CV 중심)
+# 4. 기간별 독립 학습/평가 함수 (전체 설명력 R² & Adjusted R² 중심)
 def fit_period_models(df_base_all, is_recent=False):
     if is_recent:
         df = df_base_all[df_base_all["Year"] >= 2024].copy().reset_index(drop=True)
@@ -105,13 +103,6 @@ def fit_period_models(df_base_all, is_recent=False):
     m2 = LinearRegression().fit(X2, y)
     m3 = LinearRegression().fit(X3, y)
     clf3 = LogisticRegression(random_state=42).fit(X3, y_clf)
-
-    # K-Fold 교차검증 평균 R²
-    n_splits = min(cv_folds, len(df))
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=42)
-    cv1 = cross_val_score(LinearRegression(), X1, y, cv=kf, scoring="r2").mean()
-    cv2 = cross_val_score(LinearRegression(), X2, y, cv=kf, scoring="r2").mean()
-    cv3 = cross_val_score(LinearRegression(), X3, y, cv=kf, scoring="r2").mean()
 
     def eval_m(model, X_full, p):
         ps = model.predict(X_full)
@@ -145,7 +136,6 @@ def fit_period_models(df_base_all, is_recent=False):
         "y": y, "y_raw": y_raw,
         "m1": m1, "m2": m2, "m3": m3, "clf3": clf3,
         "e1": e1, "e2": e2, "e3": e3,
-        "cv": (cv1, cv2, cv3), "n_splits": n_splits,
         "clf_res": clf_res,
         "vifs3": calc_vif(df[["Effective_Tariff_Rate", "USD_KRW", "INDPRO"]])
     }
@@ -190,8 +180,7 @@ def render_period_view(res):
     n = len(res["df"])
     st.caption(
         f"모드: **{mode_label}** | "
-        f"데이터 수: **{n}개월** (모델 1·2·3 동일 기준) | "
-        f"교차검증: **{res['n_splits']}-Fold**"
+        f"데이터 수: **{n}개월** (모델 1·2·3 동일 기준)"
     )
 
     comp_df = pd.DataFrame({
@@ -200,8 +189,7 @@ def render_period_view(res):
             "모델 2 (관세 + 환율)",
             "모델 3 (관세 + 환율 + INDPRO)"
         ],
-        f"{res['n_splits']}-Fold 평균 R²": [f"{res['cv'][0]:.4f}", f"{res['cv'][1]:.4f}", f"{res['cv'][2]:.4f}"],
-        "전체 설명력 R²": [f"{res['e1']['r2_in']:.4f}", f"{res['e2']['r2_in']:.4f}", f"{res['e3']['r2_in']:.4f}"],
+        "설명력 R²": [f"{res['e1']['r2_in']:.4f}", f"{res['e2']['r2_in']:.4f}", f"{res['e3']['r2_in']:.4f}"],
         "Adjusted R²": [f"{res['e1']['ar2_in']:.4f}", f"{res['e2']['ar2_in']:.4f}", f"{res['e3']['ar2_in']:.4f}"],
         "MAE ($B)": [f"{res['e1']['mae']:.3f}", f"{res['e2']['mae']:.3f}", f"{res['e3']['mae']:.3f}"],
         "RMSE ($B)": [f"{res['e1']['rmse']:.3f}", f"{res['e2']['rmse']:.3f}", f"{res['e3']['rmse']:.3f}"]
@@ -219,7 +207,7 @@ def render_period_view(res):
         ax1.plot(x_line, y_line, color="#e53e3e", linewidth=1.8, label="Line")
         ax1.set_xlabel("ln(Tariff)" if use_log else "Tariff (%)")
         ax1.set_ylabel("ln(Export $B)" if use_log else "Export ($B)")
-        ax1.set_title(f"CV R²={res['cv'][0]:.3f} | RMSE=${res['e1']['rmse']:.2f}B")
+        ax1.set_title(f"R²={res['e1']['r2_in']:.3f} | RMSE=${res['e1']['rmse']:.2f}B")
         ax1.legend(); ax1.grid(alpha=0.3)
         st.pyplot(fig1)
 
@@ -237,7 +225,7 @@ def render_period_view(res):
         ax2.set_xlabel("ln(Tariff)" if use_log else "Tariff")
         ax2.set_ylabel("ln(FX)" if use_log else "FX")
         ax2.set_zlabel("ln(Exp)" if use_log else "Exp($B)")
-        ax2.set_title(f"CV R²={res['cv'][1]:.3f} | RMSE=${res['e2']['rmse']:.2f}B")
+        ax2.set_title(f"R²={res['e2']['r2_in']:.3f} | RMSE=${res['e2']['rmse']:.2f}B")
         ax2.view_init(elev=22, azim=-55)
         st.pyplot(fig2)
 
@@ -251,7 +239,7 @@ def render_period_view(res):
         ax3.plot(lims, lims, "r--", linewidth=1.6, label="y=x")
         ax3.set_xlabel("Actual Export ($B)")
         ax3.set_ylabel("Predicted Export ($B)")
-        ax3.set_title(f"CV R²={res['cv'][2]:.3f} | RMSE=${res['e3']['rmse']:.2f}B")
+        ax3.set_title(f"R²={res['e3']['r2_in']:.3f} | RMSE=${res['e3']['rmse']:.2f}B")
         ax3.set_xlim(lims); ax3.set_ylim(lims)
         ax3.legend(); ax3.grid(alpha=0.3)
         st.pyplot(fig3)
